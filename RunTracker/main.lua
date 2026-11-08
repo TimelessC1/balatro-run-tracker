@@ -290,6 +290,81 @@ local function money_add(bucket, key, amount)
     t[key] = (t[key] or 0) + amount
 end
 
+--- Encaja un desglose dentro de su total.
+---
+--- Hace falta porque las dos mitades no se miden igual. El TOTAL sale de
+--- ease_dollars, que es el paso obligado de cualquier cambio de dinero y por
+--- tanto no se equivoca. Las CATEGORIAS salen de cuatro sitios mas, que
+--- apuntan dinero sin pasar por el total: las filas del cash out, el sello
+--- dorado, las cartas de la suerte y lo que paga un joker al puntuar.
+---
+--- Esos cuatro pueden dispararse mas veces de lo que se cobra de verdad. El
+--- caso claro: lo que paga un joker se apunta en cada llamada a
+--- calculate_joker, y eso ocurre una vez por carta puntuada, por joker, por
+--- retrigger y por copia de Blueprint. Se vio una derrota en el ante 1 con
+--- $8 ganados y $1137 apuntados en "scoring_jokers".
+---
+--- Antes la diferencia caia entera en "other", que salia NEGATIVO y a veces
+--- del tamano de todo lo demas junto, dejando una columna de ingresos que se
+--- anulaba sola. Un desglose que no suma el total es peor que uno impreciso.
+---
+--- Si las partes se pasan POCO, se recortan proporcionalmente hasta cuadrar.
+--- El error se reparte entre todas en vez de adivinar cual sobra: aqui no hay
+--- forma de saberlo, y castigar a una sola seria inventar.
+---
+--- Si se pasan MUCHO, el desglose entero se tira. Recortar tambien funciona,
+--- pero el resultado enganya: al ser proporcional, la categoria inflada se
+--- queda con casi todo. En una partida real de $218 con "lucky_cards" en
+--- 6840, el reparto dejaba lucky_cards=212 y blind=1 cuando lo medido de
+--- verdad en blind eran 49. Eso ya no es un desglose impreciso, es uno falso,
+--- y los totales de arriba solos dicen mas.
+local DESCARTE = 1.25   -- pasarse mas de un 25% = tirar el desglose
+
+local function encajar(t, total)
+    local suma = 0
+    for _, v in pairs(t) do if v > 0 then suma = suma + v end end
+    if suma <= total + 0.0001 then return false end   -- no se pasan: nada que hacer
+
+    -- Se apunto dinero donde no se cobro nada, o tanto de mas que repartirlo
+    -- seria inventar. No hay desglose que salvar.
+    if total <= 0 or suma > total * DESCARTE then
+        for k in pairs(t) do t[k] = nil end
+        return true
+    end
+
+    -- Orden fijo: los mismos numeros tienen que dar siempre el mismo reparto.
+    local claves = {}
+    for k, v in pairs(t) do if v > 0 then claves[#claves + 1] = k end end
+    table.sort(claves)
+
+    -- Se reparte a la baja y despues se coloca el pico que deja el redondeo,
+    -- empezando por las que mas cerca estaban de subir. Asi la suma queda
+    -- clavada en el total y no a uno o dos de distancia.
+    local dado, pico = 0, {}
+    for _, k in ipairs(claves) do
+        local exacto = t[k] * total / suma
+        local v = math.floor(exacto)
+        pico[k] = exacto - v
+        t[k] = v
+        dado = dado + v
+    end
+    local sobra = math.floor(total + 0.5) - dado
+    table.sort(claves, function(a, b)
+        if pico[a] ~= pico[b] then return pico[a] > pico[b] end
+        return a < b
+    end)
+    local i = 0
+    while sobra > 0 and #claves > 0 do
+        local k = claves[(i % #claves) + 1]
+        t[k] = t[k] + 1
+        sobra = sobra - 1
+        i = i + 1
+    end
+
+    for k, v in pairs(t) do if v == 0 then t[k] = nil end end
+    return true
+end
+
 --- Lo que se manda: las categorias que tienen algo, mas el resto.
 local function money_summary()
     if not CFG.track_money then return nil end
@@ -297,30 +372,61 @@ local function money_summary()
     if not m then return nil end
     if m.earned == 0 and m.spent == 0 then return nil end
 
-    local classified = 0
     local from = {}
-    for k, v in pairs(m.from) do
-        if v ~= 0 then from[k] = v; classified = classified + v end
-    end
-    local spent_classified = 0
+    for k, v in pairs(m.from) do if v ~= 0 then from[k] = v end end
     local spent_on = {}
-    for k, v in pairs(m.spent_on) do
-        if v ~= 0 then spent_on[k] = v; spent_classified = spent_classified + v end
+    for k, v in pairs(m.spent_on) do if v ~= 0 then spent_on[k] = v end end
+
+    -- Total en cero con categorias llenas: lo que falta es el TOTAL, no las
+    -- partes.
+    --
+    -- El caso normal es el contrario —el total manda y las partes se pasan—,
+    -- pero aqui no hay nada que se haya pasado: hay un desglose entero contra
+    -- un cero. Eso no es una categoria inflada, es el contador del total que
+    -- no llego a registrar.
+    --
+    -- Va ANTES de encajar(), que con total 0 tira el desglose entero
+    -- (total <= 0) y perderia el unico dato bueno que queda.
+    --
+    -- Solo cuando es exactamente cero: un total pequeno pero real si es una
+    -- categoria disparada, y ese sigue su camino de siempre.
+    --
+    -- La MISMA regla esta en arreglarDinero() del Worker, que la aplica a las
+    -- partidas ya guardadas. Si se toca una, hay que tocar la otra.
+    local earned = m.earned
+    if earned == 0 then
+        local suma = 0
+        for _, v in pairs(from) do if v > 0 then suma = suma + v end end
+        if suma > 0 then earned = suma end
     end
 
-    -- El mismo resto para las dos mitades. El del gasto tambien hace falta:
-    -- hay desafios que cobran por descartar, y sin esto no se veria.
-    local rest = m.earned - classified
-    if rest > 0.0001 or rest < -0.0001 then from.other = rest end
+    -- Primero cuadrar, despues mirar lo que falta.
+    local ajustado = encajar(from, earned)
+    if encajar(spent_on, m.spent) then ajustado = true end
+
+    local classified = 0
+    for _, v in pairs(from) do classified = classified + v end
+    local spent_classified = 0
+    for _, v in pairs(spent_on) do spent_classified = spent_classified + v end
+
+    -- Lo que no supimos atribuir. Ya no puede salir negativo: encajar() se
+    -- encarga de que las partes nunca pasen del total. El del gasto tambien
+    -- hace falta: hay desafios que cobran por descartar, y sin esto no se
+    -- veria.
+    local rest = earned - classified
+    if rest > 0.0001 then from.other = rest end
     local spent_rest = m.spent - spent_classified
-    if spent_rest > 0.0001 or spent_rest < -0.0001 then spent_on.other = spent_rest end
+    if spent_rest > 0.0001 then spent_on.other = spent_rest end
 
     return {
-        earned   = m.earned,
+        earned   = earned,
         spent    = m.spent,
         rerolls  = m.rerolls,
         from     = next(from) and from or nil,
         spent_on = next(spent_on) and spent_on or nil,
+        -- Que el desglose se toco. La web lo dice, para que nadie lea esas
+        -- cifras como medidas exactas.
+        adjusted = ajustado or nil,
     }
 end
 
