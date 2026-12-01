@@ -64,7 +64,7 @@ The mod writes these to your Balatro save folder:
 |------|------------|
 | `run_tracker_results.txt` | One readable line per run (see `example_results.txt`) |
 | `run_tracker_log.jsonl` | The raw payload of every run, as a backup |
-| `run_tracker_log_<name>.jsonl` | Only while you keep an extra log open (see below) |
+| `run_tracker_log_<name>.jsonl` | One per named extra-log slot (see below) |
 | `run_tracker_pending.jsonl` | Runs whose upload failed; retried on next launch |
 | `run_tracker_identity.txt` | Your user code and name tag |
 
@@ -75,19 +75,28 @@ is still in `run_tracker_log.jsonl`.
 ## Extra logs
 
 Want to measure just October, or a challenge, or a streak? In
-**Mods > Run Tracker > Config**, type a name under **Extra log** and press
-**Start**. From then on every finished run is written twice: to the usual
+**Mods > Run Tracker > Config** there are three slots under **Logs**. Type a
+name in one and every finished run is written twice from then on: to the usual
 `run_tracker_log.jsonl` *and* to `run_tracker_log_<your name>.jsonl`.
 
-Press **Stop** to close it. The file stays where it is, holding exactly the
-runs you played while it was open — drop it into the **My stats** tab of the
-site to see that period on its own.
+Press **Clear** to stop. Nothing to open or close and no hidden state: a slot
+with a name in it is recording, an empty one isn't, so the list always shows
+where your runs are going.
 
-The main log always records everything, whatever you do with the extra ones.
+Clearing a slot never deletes the file. It stays where it is, holding exactly
+the runs you played while it had a name — drop it into the **My stats** tab of
+the site to see that period on its own.
+
+The first line of the list is `run_tracker_log.jsonl` and has no box and no
+Clear button: the main log always records everything, whatever you do with the
+other three.
+
 Spaces in the name become underscores, so "October streak" gives you
-`run_tracker_log_October_streak.jsonl`. You can keep up to 8 open at once; if
-more than one is open, type its name before pressing Stop. Open logs survive
-closing the game.
+`run_tracker_log_October_streak.jsonl`. Names survive closing the game.
+
+*Coming from 1.26 or earlier?* The old notebooks (up to 8, with Start and Stop)
+become slots on first launch. If you had more than three open, the extras stop
+being written — their files stay in the folder with everything they already had.
 
 ## Running your own server
 

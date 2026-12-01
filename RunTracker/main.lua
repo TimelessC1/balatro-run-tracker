@@ -1405,10 +1405,38 @@ if type(UI.user_code)   ~= "string" then UI.user_code   = "" end
 if type(UI.user_tag)    ~= "string" then UI.user_tag    = "" end
 if type(UI.upload)      ~= "boolean" then UI.upload      = true end
 if type(UI.notice_seen) ~= "boolean" then UI.notice_seen = false end
--- Los cuadernos abiertos. Se filtra al cargar porque esto viaja en un .jkr
--- que se puede editar a mano, y un nombre raro aqui acabaria siendo un
--- nombre de fichero raro.
-if type(UI.extra_logs) ~= "table" then UI.extra_logs = {} end
+--- TRES RANURAS DE LOG EXTRA.
+---
+--- Antes esto era una lista de hasta ocho "cuadernos" que se abrian y se
+--- cerraban con dos botones. Son tres casillas: lo que escribas en una es
+--- el fichero al que se graba, y borrarla deja de grabar. Sin botones, sin
+--- estado invisible, y se ve de un vistazo a donde va cada partida.
+---
+--- Se guardan como tres campos sueltos y no como lista porque es lo que
+--- enlaza cada casilla con su sitio en la configuracion: la lista obligaba
+--- a reconstruirla entera en cada pulsacion.
+local SLOTS = { "log_slot_1", "log_slot_2", "log_slot_3" }
+for _, k in ipairs(SLOTS) do
+    if type(UI[k]) ~= "string" then UI[k] = "" end
+end
+
+--- Lo que hubiera de la version de los cuadernos pasa a las ranuras. Caben
+--- tres; si alguien tenia mas abiertos, los de sobra dejan de escribirse.
+--- Sus ficheros NO se borran: siguen en la carpeta con lo que ya tenian, y
+--- se pueden cargar en la web igual.
+if type(UI.extra_logs) == "table" and #UI.extra_logs > 0 then
+    -- Cada cuaderno va a la siguiente ranura LIBRE, no a la siguiente a
+    -- secas: si una ya tuviera algo escrito, ocupar su turno con ella haria
+    -- desaparecer ese cuaderno teniendo las otras dos vacias.
+    for _, v in ipairs(UI.extra_logs) do
+        if type(v) == "string" and v ~= "" then
+            for _, k in ipairs(SLOTS) do
+                if UI[k] == "" then UI[k] = v break end
+            end
+        end
+    end
+    UI.extra_logs = nil
+end
 
 --- SteamID64 en crudo. Se lee aunque send_steam_id este desactivado: el
 --- codigo de usuario es un hash y el ID en si no sale de tu maquina.
@@ -1859,11 +1887,14 @@ local function extra_log_file(label)
     return "run_tracker_log_" .. label .. ".jsonl"
 end
 
---- Los cuadernos abiertos, ya limpios y sin repetidos.
+--- Las ranuras con algo escrito, ya limpias y sin repetidos.
+--- Se limpia AQUI y no al escribir en la casilla: lo que teclea alguien va
+--- cambiando letra a letra, y limpiarlo en caliente le borraria el espacio
+--- recien pulsado mientras escribe "Run streak".
 local function extra_logs()
     local out, seen = {}, {}
-    for _, v in ipairs(UI.extra_logs or {}) do
-        local c = clean_label(v)
+    for _, k in ipairs(SLOTS) do
+        local c = clean_label(UI[k])
         if c and not seen[c:lower()] then
             seen[c:lower()] = true
             out[#out + 1] = c
@@ -2059,20 +2090,6 @@ end
 --- queda sin ancho y el nodo desaparece.
 local SEED_UI = { status = "Run Tracker is ready", code = "" }
 
---- Lo que se escribe en el cuadro de los cuadernos, y la linea que dice en
---- que se esta grabando ahora mismo.
-local EXTRA_UI = { name = "", list = "" }
-
---- Repinta la linea de estado. Es texto dinamico (dyn_txt), asi que cambiarlo
---- aqui se ve sin tener que rehacer la pestana.
-local function refresh_extra_list()
-    local open = extra_logs()
-    if #open == 0 then
-        EXTRA_UI.list = "Recording to the main log only"
-    else
-        EXTRA_UI.list = "Also recording to: " .. table.concat(open, ", ")
-    end
-end
 
 G.FUNCS = G.FUNCS or {}
 
@@ -2103,75 +2120,6 @@ if CFG.track_rounds and type(G.FUNCS.skip_blind) == "function" then
     end
 end
 
---- Abrir un cuaderno. El nombre sale del cuadro de texto; si esta vacio o no
---- queda nada despues de limpiarlo, se dice y no se toca nada.
-G.FUNCS.runtrk_extra_start = function()
-    local label = clean_label(EXTRA_UI.name)
-    if not label then
-        SEED_UI.status = "Type a name first"
-        return
-    end
-
-    local open = extra_logs()
-    for _, v in ipairs(open) do
-        if v:lower() == label:lower() then
-            SEED_UI.status = label .. " is already open"
-            return
-        end
-    end
-    if #open >= MAX_EXTRA_LOGS then
-        SEED_UI.status = "Too many open (max " .. MAX_EXTRA_LOGS .. ")"
-        return
-    end
-
-    open[#open + 1] = label
-    UI.extra_logs = open
-    pcall(SMODS.save_mod_config, MOD)
-    refresh_extra_list()
-    EXTRA_UI.name = ""
-    -- El fichero no se crea aqui: nace con la primera partida que acabes. Asi
-    -- abrir un cuaderno y arrepentirse no deja un fichero vacio tirado.
-    SEED_UI.status = "Recording to " .. extra_log_file(label)
-    log("extra log opened: " .. extra_log_file(label))
-end
-
---- Cerrar un cuaderno. Con uno solo abierto no hace falta escribir nada: se
---- cierra ese. Con varios hay que decir cual, que es la contrapartida de
---- poder tener varios a la vez.
-G.FUNCS.runtrk_extra_stop = function()
-    local open = extra_logs()
-    if #open == 0 then
-        SEED_UI.status = "No extra log is open"
-        return
-    end
-
-    local label = clean_label(EXTRA_UI.name)
-    if not label then
-        if #open > 1 then
-            SEED_UI.status = "Type which one to stop"
-            return
-        end
-        label = open[1]
-    end
-
-    local rest, found = {}, nil
-    for _, v in ipairs(open) do
-        if v:lower() == label:lower() then found = v else rest[#rest + 1] = v end
-    end
-    if not found then
-        SEED_UI.status = label .. " is not open"
-        return
-    end
-
-    UI.extra_logs = rest
-    pcall(SMODS.save_mod_config, MOD)
-    refresh_extra_list()
-    EXTRA_UI.name = ""
-    -- Cerrarlo solo deja de escribir: el fichero se queda donde esta, con
-    -- todo lo que llevaba dentro.
-    SEED_UI.status = "Stopped " .. found .. " (file kept)"
-    log("extra log closed: " .. extra_log_file(found))
-end
 
 G.FUNCS.runtrk_copy_code = function()
     local code = try(resolved_user_code, "")
@@ -2181,6 +2129,68 @@ G.FUNCS.runtrk_copy_code = function()
     end
     local copied = pcall(love.system.setClipboardText, code)
     SEED_UI.status = copied and (code .. " copied") or code
+end
+
+--------------------------------------------------------------
+-- Vaciar una ranura de log extra
+--------------------------------------------------------------
+--
+-- Borrar el nombre a mano son cuarenta pulsaciones de retroceso, y una ranura
+-- se apaga justamente vaciandola: la via normal para dejar de grabar en un
+-- fichero era la mas incomoda del panel. Con esto es un clic.
+--
+-- NO SE TOCA EL FICHERO. Vaciar la ranura solo deja de escribir en el; lo que
+-- ya tenia sigue en la carpeta y se puede cargar en la web igual. Y el log
+-- general nunca entra aqui.
+--
+-- SE BORRA CON LAS TECLAS DEL JUEGO, no asignando "" al campo.
+--
+-- La casilla de texto no se lee del campo de configuracion cada cuadro: al
+-- crearse reparte el texto en una letra por nodo (`text.letters`) y lleva su
+-- propio cursor. Poner UI[k] = "" dejaria el campo vacio y la casilla
+-- mostrando el nombre de antes, y la siguiente tecla que se pulsara lo
+-- reconstruiria desde los nodos. Asi que se hace lo que hace el boton de
+-- pegar seed del juego (:946): engancharse a la casilla y mandar teclas.
+local function clear_slot(e, i)
+    local id = "runtrk_slot_" .. i
+    -- El nombre que habia, para poder decir cual se cerro. Limpio, que es el
+    -- que da el fichero: lo que se teclea puede llevar espacios y acentos.
+    local antes = clean_label(UI[SLOTS[i]])
+    local ok = pcall(function()
+        local caja = e.UIBox:get_UIE_by_ID(id)
+        -- Lo mismo que select_text_input: el nodo con las letras esta dos
+        -- niveles por debajo del que lleva el id.
+        G.CONTROLLER.text_input_hook = caja.children[1].children[1]
+        G.CONTROLLER.text_input_id = id
+
+        -- Al final y borrando hacia atras. El juego ignora el retroceso con
+        -- la casilla ya vacia, asi que pasarse de pulsaciones no hace nada.
+        for _ = 1, 40 do G.FUNCS.text_input_key({ key = "right" }) end
+        for _ = 1, 40 do G.FUNCS.text_input_key({ key = "backspace" }) end
+        -- Suelta el engancho y devuelve el color de reposo a la casilla.
+        G.FUNCS.text_input_key({ key = "return" })
+    end)
+
+    -- Aunque lo de arriba fallara, el campo queda vacio: es el que decide a
+    -- que ficheros se escribe. Peor una casilla que se vea mal un rato que
+    -- seguir grabando en un fichero que el jugador dio por cerrado.
+    UI[SLOTS[i]] = ""
+    G.CONTROLLER.text_input_hook = nil
+    pcall(SMODS.save_mod_config, MOD)
+
+    -- Se dice el nombre que habia, no "ranura 2": las lineas no van numeradas
+    -- en la lista, y el jugador reconoce el cuaderno por como lo llamo.
+    local abiertos = #extra_logs()
+    SEED_UI.status = (antes and ("Stopped recording to " .. extra_log_file(antes))
+                            or "That one was already empty") ..
+        (abiertos > 0 and ("  -  " .. abiertos .. " still recording") or "") ..
+        (ok and "" or "  -  reopen Config to refresh the box")
+    log("extra log slot " .. i .. " cleared by the player" ..
+        (antes and (" (" .. antes .. ")") or ""))
+end
+
+for i = 1, 3 do
+    G.FUNCS["runtrk_clear_slot_" .. i] = function(e) clear_slot(e, i) end
 end
 
 --------------------------------------------------------------
@@ -2220,9 +2230,6 @@ MOD.config_tab = function()
     local code = try(resolved_user_code, "?")
     local tag  = try(resolved_user_tag, "????")
     SEED_UI.code = code
-    -- Al abrir la pestana, que la linea de cuadernos diga la verdad de ahora:
-    -- puede haberse abierto uno en otra sesion.
-    refresh_extra_list()
     local persona = steam_persona()
     -- El nombre que saldria si dejas el cuadro vacio.
     local auto = (persona or profile_name() or "Anonymous") .. "#" .. tag
@@ -2231,88 +2238,127 @@ MOD.config_tab = function()
         and (CFG.endpoint:match("^https?://([^/]+)") or CFG.endpoint)
         or "nowhere (no endpoint set)"
 
+    -- Las filas se van metiendo en una lista en vez de escribirse de una
+    -- pieza: asi una fila puede no estar. Con la tabla literal habia que
+    -- dejar un nodo vacio en su lugar, que ocupa su hueco igual y entonces
+    -- no se ahorra nada.
+    local filas = {}
+    local function fila(n) filas[#filas + 1] = n end
+
+    -- Nombre + numero, todo en una linea. El numero es texto suelto, fuera
+    -- del cuadro, asi que no hay forma de editarlo.
+    fila(row({
+        txt("Name  ", 0.35, G.C.UI.TEXT_INACTIVE),
+        create_text_input({
+            id          = "runtrk_name",
+            ref_table   = UI,
+            ref_value   = "player_name",
+            w           = 3.6,
+            h           = 0.6,
+            max_length  = 24,
+            prompt_text = persona or "Your name",
+        }),
+        txt(" #" .. tag, 0.4, G.C.BLUE),
+    }))
+    -- Con el cuadro lleno esta linea sobra: el nombre se ve. Vacio no,
+    -- porque entonces sales con otro y conviene saber cual; sin Steam, "your
+    -- Steam name" no explica nada y la gente acaba publicando como Anonymous
+    -- sin enterarse.
+    if UI.player_name == "" then
+        fila(row({ txt("empty: you appear as " .. auto,
+                       0.26, G.C.UI.TEXT_INACTIVE) }))
+    end
+
+    -- Codigo y su boton, en la misma fila.
+    fila(row({
+        txt("Code  ", 0.35, G.C.UI.TEXT_INACTIVE),
+        txt(code .. "  ", 0.38, G.C.BLUE),
+        UIBox_button({
+            label = { "Copy" }, button = "runtrk_copy_code",
+            colour = G.C.GREY, minw = 1.6, minh = 0.45, scale = 0.3,
+        }),
+    }))
+
+    fila(row({
+        create_toggle({
+            label = "Upload my runs",
+            ref_table = UI,
+            ref_value = "upload",
+            label_scale = 0.3,
+            w = 2,
+        }),
+    }))
+
+    -- TRES RANURAS DE LOG EXTRA.
+    --
+    -- Cada partida se escribe siempre en el log general. Ademas, por cada
+    -- ranura con algo escrito, se escribe otra copia en
+    -- run_tracker_log_<lo que pusiste>.jsonl.
+    --
+    -- Son casillas y no botones: escribir el nombre ya es encenderla y
+    -- borrarlo apagarla, asi que no hay estado invisible ni "abrir" y
+    -- "cerrar" que recordar, y se ve de un vistazo a donde va cada partida.
+    fila(row({ txt("Logs  ", 0.3, G.C.UI.TEXT_INACTIVE),
+               txt("name one to also record there, Clear to stop", 0.24,
+                   G.C.UI.TEXT_INACTIVE) }))
+
+    -- LA PRIMERA LINEA ES EL LOG GENERAL, Y NO SE TOCA.
+    --
+    -- Estaba solo mencionado en el pie, y eso hacia parecer que las unicas
+    -- tres lineas de la lista eran todo lo que se graba. Es al contrario: el
+    -- general lo lleva todo siempre y las otras son copias ademas de el. Va
+    -- primero y con su nombre a la vista para que se entienda de un vistazo.
+    --
+    -- No es una casilla ni lleva Clear a proposito: dejar de grabar tus
+    -- propias partidas no es una opcion del mod, y una casilla gris que no
+    -- responde se lee como que algo esta roto. Asi que no hay casilla: es
+    -- texto, como lo que es.
+    fila(row({
+        txt("    ", 0.3, G.C.UI.TEXT_INACTIVE),
+        txt(LOG_FILE, 0.28, G.C.BLUE),
+        txt("  always", 0.24, G.C.UI.TEXT_INACTIVE),
+    }))
+
+    for i, k in ipairs(SLOTS) do
+        fila(row({
+            txt("    ", 0.3, G.C.UI.TEXT_INACTIVE),
+            create_text_input({
+                id          = "runtrk_slot_" .. i,
+                ref_table   = UI,
+                ref_value   = k,
+                w           = 4.4,
+                h           = 0.55,
+                max_length  = 40,
+                -- Las tres iguales. La primera ponia "Run streak" de ejemplo,
+                -- y un ejemplo en la casilla de arriba y "empty" en las otras
+                -- dos se lee como que la primera es especial, que no lo es:
+                -- las tres hacen lo mismo y da igual cual uses.
+                prompt_text = "empty",
+            }),
+            -- Vaciar la casilla es lo que apaga la ranura, y a mano son
+            -- cuarenta retrocesos. El boton va siempre, tenga algo escrito o
+            -- no: aparecer y desaparecer movia las tres filas de sitio cada
+            -- vez que se escribia la primera letra.
+            UIBox_button({
+                label = { "Clear" }, button = "runtrk_clear_slot_" .. i,
+                colour = G.C.GREY, minw = 1.3, minh = 0.45, scale = 0.26,
+            }),
+        }))
+    end
+
+    -- El estado va en su propia fila: cambia de largo al pulsar un boton, y
+    -- al lado de otra cosa la desplazaria cada vez.
+    fila(row({ dyn_txt(SEED_UI, "status", 0.28) }))
+
+    -- Las dos lineas del pie, juntas: dicen lo mismo de antes en la mitad
+    -- de sitio.
+    fila(row({ txt(host .. "  -  local copy in " .. TXT_FILE,
+                   0.24, G.C.UI.TEXT_INACTIVE) }))
+
     return {
         n = G.UIT.ROOT,
         config = { align = "cm", minw = 8, padding = 0.12, r = 0.1, colour = G.C.BLACK },
-        nodes = {
-            -- Nombre + numero, todo en una linea. El numero es texto suelto,
-            -- fuera del cuadro, asi que no hay forma de editarlo.
-            row({
-                txt("Name  ", 0.35, G.C.UI.TEXT_INACTIVE),
-                create_text_input({
-                    id          = "runtrk_name",
-                    ref_table   = UI,
-                    ref_value   = "player_name",
-                    w           = 3.6,
-                    h           = 0.6,
-                    max_length  = 24,
-                    prompt_text = persona or "Your name",
-                }),
-                txt(" #" .. tag, 0.4, G.C.BLUE),
-            }),
-            -- Si el cuadro esta vacio hay que decir con que nombre vas a
-            -- salir, no de donde sale: sin Steam, "your Steam name" no
-            -- explica nada y la gente acaba publicando como Anonymous.
-            row({ txt(UI.player_name ~= ""
-                    and "the leaderboard shows this name"
-                    or  ("empty: you appear as " .. auto),
-                0.26, G.C.UI.TEXT_INACTIVE) }),
-
-            -- Codigo y su boton, en la misma fila.
-            row({
-                txt("Code  ", 0.35, G.C.UI.TEXT_INACTIVE),
-                txt(code .. "  ", 0.38, G.C.BLUE),
-                UIBox_button({
-                    label = { "Copy" }, button = "runtrk_copy_code",
-                    colour = G.C.GREY, minw = 1.6, minh = 0.45, scale = 0.3,
-                }),
-            }),
-
-            row({
-                create_toggle({
-                    label = "Upload my runs",
-                    ref_table = UI,
-                    ref_value = "upload",
-                    label_scale = 0.3,
-                    w = 2,
-                }),
-            }),
-
-            -- Cuadernos. Un cuadro y dos botones: el mismo nombre sirve para
-            -- abrir y para cerrar. Se hace asi, y no con una fila por
-            -- cuaderno abierto con su boton, porque la pestana se construye
-            -- una sola vez al abrirla: anadir y quitar filas obligaria a
-            -- rehacerla entera cada vez que pulsas.
-            row({ txt("Extra log", 0.3, G.C.UI.TEXT_INACTIVE) }),
-            row({
-                create_text_input({
-                    id          = "runtrk_extra",
-                    ref_table   = EXTRA_UI,
-                    ref_value   = "name",
-                    w           = 3.2,
-                    h           = 0.6,
-                    max_length  = 40,
-                    prompt_text = "Run streak",
-                }),
-                UIBox_button({
-                    label = { "Start" }, button = "runtrk_extra_start",
-                    colour = G.C.BLUE, minw = 1.5, minh = 0.5, scale = 0.3,
-                }),
-                UIBox_button({
-                    label = { "Stop" }, button = "runtrk_extra_stop",
-                    colour = G.C.GREY, minw = 1.5, minh = 0.5, scale = 0.3,
-                }),
-            }),
-            row({ dyn_txt(EXTRA_UI, "list", 0.26) }),
-
-            -- El estado va en su propia fila: cambia de largo al pulsar el
-            -- boton, y al lado de otra cosa la desplazaria cada vez.
-            row({ dyn_txt(SEED_UI, "status", 0.28) }),
-
-            row({ txt("Sent to " .. host, 0.24, G.C.UI.TEXT_INACTIVE) }),
-            row({ txt("Always saved locally in run_tracker_results.txt",
-                0.24, G.C.UI.TEXT_INACTIVE) }),
-        },
+        nodes = filas,
     }
 end
 
