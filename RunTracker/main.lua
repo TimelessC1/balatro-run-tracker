@@ -58,6 +58,8 @@ local CFG = {
     track_rounds = true,
     -- Apuntar los vales que canjeas, en orden.
     track_vouchers = true,
+    -- Cuantas Wheel of Fortune usaste, cuantas acertaron y que edicion salio.
+    track_wheels = true,
     -- Nivel y veces jugada de cada mano de poker. Es una sola lectura de
     -- G.GAME.hands al cerrar la partida: el juego ya lleva la cuenta, aqui
     -- no se cuenta nada durante la run.
@@ -600,6 +602,35 @@ local function collect_stickers(card)
     return list, flags, tally, conflict
 end
 
+--- Un joker apagado PARA SIEMPRE, que es el unico apagado que vale la pena
+--- anotar en una partida terminada.
+---
+--- En Balatro `card.debuff` se pone por dos motivos muy distintos:
+---
+---   * El perecedero se le acabo. En card.lua, calculate_perishable() baja
+---     perish_tally cada ronda y al llegar a cero llama a set_debuff(); y
+---     set_debuff() empieza con "si es perecedero y el contador esta a cero,
+---     queda apagado" y se va, ignorando lo que le pidan. O sea: una vez
+---     apagado por esto, no hay vuelta atras en toda la partida.
+---
+---   * Una ciega jefe. Crimson Heart apaga un joker al azar en cada mano y
+---     DESAPAGA los demas (blind.lua: recorre G.jokers.cards llamando
+---     set_debuff(false) y luego elige uno nuevo). Es decir, va rotando: el
+---     que este apagado al acabar la partida es casualidad de la ultima mano,
+---     no algo que pasara en la partida.
+---
+--- Por eso se mira el perecedero y no `card.debuff`: lo primero describe la
+--- partida, lo segundo describe el instante en que se guardo.
+local function debuffed_for_good(card)
+    local a = card and card.ability
+    if type(a) ~= "table" then return false end
+    if not a.perishable then return false end
+    local t = a.perish_tally
+    -- Comparar un numero consigo mismo descarta NaN, que no es imposible si
+    -- otro mod anda tocando el contador.
+    return type(t) == "number" and t == t and t <= 0
+end
+
 --- "[eternal] [perish 2] [rental]" para la linea del txt.
 local function stickers_desc(j)
     local list = j and j.stickers
@@ -612,6 +643,10 @@ local function stickers_desc(j)
         end
         out[#out + 1] = "[" .. label .. "]"
     end
+    -- Y si se le acabo el perecedero, que quede dicho tambien en el txt y no
+    -- solo en el jsonl: "[perish 0]" es un contador a cero, y "[disabled]" es
+    -- lo que de verdad paso. La palabra es la del juego (k_disabled_ex).
+    if j.debuffed then out[#out + 1] = "[disabled]" end
     return " " .. table.concat(out, " ")
 end
 
@@ -719,14 +754,28 @@ local function retrato(card)
     }
 end
 
---- Las lucky de una carta, si disparo alguna vez.
+--- Las lucky de una carta, si llego a tirar el dado alguna vez.
+---
+--- Se devuelve aunque no haya acertado nunca: cero de veinte es un dato, y
+--- antes esa carta desaparecia del recuento como si no hubiera jugado.
 local function disparos(id)
     local d = id and suertudas[id]
     if not d then return nil end
-    if (d.mult or 0) == 0 and (d.cash or 0) == 0 then return nil end
+    local nm, nc = d.n_mult or 0, d.n_cash or 0
+    if (d.mult or 0) == 0 and (d.cash or 0) == 0 and nm == 0 and nc == 0 then
+        return nil
+    end
     return {
         mult = d.mult ~= 0 and d.mult or nil,
         cash = d.cash ~= 0 and d.cash or nil,
+        -- Las tiradas de cada dado, que son el denominador de arriba.
+        n_mult = nm ~= 0 and nm or nil,
+        n_cash = nc ~= 0 and nc or nil,
+        -- Disparos de la carta, y en cuantos cayeron los dos dados. Con esto
+        -- se reparten los disparos en cuatro grupos sin que ninguno se cuente
+        -- dos veces; ver el comentario de cierra_disparo.
+        ev = (d.ev or 0) ~= 0 and d.ev or nil,
+        both = (d.ambos or 0) ~= 0 and d.ambos or nil,
         v_mult = d.v_mult, v_cash = d.v_cash,
     }
 end
@@ -793,18 +842,92 @@ end
 -- Apagarla no puede cambiar la partida: se guarda lo que hubiera y al final se
 -- restituye encendida si lo estaba antes O si acaba de saltar. Lucky Cat lee
 -- context.other_card.lucky_trigger mas tarde y la sigue viendo igual.
-local function apunta_lucky(card, clase, valor)
+-- SE CUENTAN LAS TIRADAS, NO LAS VECES QUE SE JUGO LA CARTA.
+--
+-- No son lo mismo en cuanto hay un repetidor. Con Hanging Chad la carta se
+-- juega UNA vez y puntua TRES, y el juego tira los dados en cada puntuacion,
+-- no en cada jugada: son tres oportunidades de +Mult y tres de +$. Lo mismo
+-- con Sock and Buskin, Dusk, Seltzer o Hack.
+--
+-- Antes el denominador salia de base.times_played, el contador del juego, que
+-- cuenta jugadas. Con repetidores se quedaba corto y podia enseñar "3/1":
+-- tres aciertos sobre una sola jugada. Aqui se cuenta la tirada donde ocurre,
+-- que es justo esta funcion, asi que el numero es exacto y no una cota.
+-- El disparo que se esta midiendo ahora mismo, o nil fuera de uno. Se
+-- declara aqui arriba a proposito: en Lua un `local` no existe para las
+-- funciones de mas arriba, y apunta_lucky lo mira.
+local disparo_abierto = nil
+
+local function apunta_lucky(card, clase, valor, salto)
     local id = num(card and card.sort_id)
     if not id then return end
     local d = suertudas[id]
-    if not d then d = { mult = 0, cash = 0 }; suertudas[id] = d end
+    if not d then
+        d = { mult = 0, cash = 0, n_mult = 0, n_cash = 0, ev = 0, ambos = 0 }
+        suertudas[id] = d
+    end
+
+    -- Lo que salio en ESTE disparo, para saber al cerrarlo si cayeron los
+    -- dos dados a la vez. Ver envuelve_eval_card, mas abajo.
+    if disparo_abierto then
+        disparo_abierto[id] = disparo_abierto[id] or
+                              { d = d, mult = false, cash = false }
+        if salto then disparo_abierto[id][clase] = true end
+    end
+
+    -- La tirada cuenta siempre, salga o no.
+    local tiradas = "n_" .. clase
+    d[tiradas] = (d[tiradas] or 0) + 1
+
+    if not salto then return end
     d[clase] = (d[clase] or 0) + 1
     -- El valor se guarda una vez: es el mismo en cada disparo de esa carta.
     local campo = "v_" .. clase
     if d[campo] == nil then d[campo] = num(valor) end
 end
 
-local function envuelve_lucky(metodo, clase, saca_valor)
+-- UN DISPARO, NO DOS TIRADAS SUELTAS.
+--
+-- Los dos dados de una lucky se tiran en el mismo sitio y en el mismo orden:
+-- eval_card() llama a get_chip_mult() y, unas lineas despues, a
+-- get_p_dollars() (functions/common_events.lua). O sea que eval_card ES el
+-- disparo, y envolviendolo se sabe que las dos tiradas son del mismo.
+--
+-- Hace falta para poder decir cuantas veces cayeron LOS DOS a la vez. Con los
+-- totales por carta eso no se puede sacar: 10 de mult y 3 de dinero sobre 50
+-- disparos puede ser desde 0 hasta 3 dobles, y restar sin saberlo deja la
+-- porcion de "ninguno" corta justo en esos casos.
+local function cierra_disparo()
+    if not disparo_abierto then return end
+    for _, e in pairs(disparo_abierto) do
+        e.d.ev = (e.d.ev or 0) + 1
+        if e.mult and e.cash then e.d.ambos = (e.d.ambos or 0) + 1 end
+    end
+    disparo_abierto = nil
+end
+
+if CFG.track_deck and type(eval_card) == "function" then
+    local eval_ref = eval_card
+    -- Anidado no pasa —eval_card no se llama a si misma—, pero si saltara un
+    -- error dentro, el disparo se queda abierto y contaria de mas en el
+    -- siguiente. Por eso se cierra pase lo que pase.
+    function eval_card(card, context)
+        local fuera = disparo_abierto
+        disparo_abierto = {}
+        local ok, a, b, c = pcall(eval_ref, card, context)
+        pcall(cierra_disparo)
+        disparo_abierto = fuera
+        if not ok then error(a, 0) end
+        return a, b, c
+    end
+end
+
+--- `tira` dice si en ESTA llamada el juego llega de verdad al dado. Sin ello
+--- se contarian tiradas que no existen: get_p_dollars solo tira cuando
+--- ability.p_dollars es mayor que cero, y sale antes en cuanto la carta es un
+--- joker. Contar de mas infla el denominador y hace pensar que tienes peor
+--- suerte de la que tienes.
+local function envuelve_lucky(metodo, clase, saca_valor, tira)
     if type(Card) ~= "table" or type(Card[metodo]) ~= "function" then return end
     local ref = Card[metodo]
     Card[metodo] = function(self, ...)
@@ -813,21 +936,165 @@ local function envuelve_lucky(metodo, clase, saca_valor)
                      and self.ability.effect == "Lucky Card"
         if not mira then return ref(self, ...) end
 
+        local hubo_dado = true
+        if tira then
+            local ok, v = pcall(tira, self)
+            hubo_dado = ok and v and true or false
+        end
+
         local antes = self.lucky_trigger
         self.lucky_trigger = nil
         local a, b, c = ref(self, ...)
         local salto = self.lucky_trigger and true or false
         self.lucky_trigger = (antes or salto) or nil
-        if salto then pcall(apunta_lucky, self, clase, saca_valor(self)) end
+        -- Si salto, hubo dado por definicion, aunque `tira` dijera que no.
+        if hubo_dado or salto then
+            pcall(apunta_lucky, self, clase, saca_valor(self), salto)
+        end
         return a, b, c
     end
 end
 
 if CFG.track_deck then
     envuelve_lucky("get_chip_mult", "mult",
-                   function(c) return c.ability and c.ability.mult end)
+                   function(c) return c.ability and c.ability.mult end,
+                   -- Sale con 0 antes de tirar si la carta es un joker.
+                   function(c) return c.ability.set ~= "Joker" end)
     envuelve_lucky("get_p_dollars", "cash",
-                   function(c) return c.ability and c.ability.p_dollars end)
+                   function(c) return c.ability and c.ability.p_dollars end,
+                   -- El dado del dinero solo se tira con p_dollars > 0.
+                   function(c) return (num(c.ability.p_dollars) or 0) > 0 end)
+end
+
+
+--------------------------------------------------------------
+-- La Wheel of Fortune: cuantas usaste y que salio
+--------------------------------------------------------------
+--
+-- 1 de 4 para ponerle una edicion a un joker al azar. El juego no guarda ni
+-- cuantas usaste ni como fueron, asi que las dos cosas se apuntan aqui.
+--
+-- SON DOS ENGANCHES Y NO UNO, y cada uno mide una cosa distinta:
+--
+--   Card:use_consumeable   se llama una vez por uso -> el denominador
+--   poll_edition           solo se llama si ACERTO  -> el numerador
+--
+-- Lo segundo merece explicacion. El juego tira el dado dentro de
+-- use_consumeable (card.lua:1793), pero la edicion la elige mas tarde, en un
+-- evento aplazado, asi que mirando el resultado del uso no se sabe como fue.
+-- Lo que si se sabe es que `poll_edition("wheel_of_fortune", ...)` esta en la
+-- rama del acierto y en ninguna otra: si se llama, salto, y ademas lo que
+-- devuelve ES la edicion. Un solo envoltorio da las dos respuestas.
+--
+-- Ectoplasm y Hex pasan por el mismo trozo de codigo pero no llaman a
+-- poll_edition —su edicion es fija— asi que no se cuelan aqui.
+--
+-- Va en G.GAME, que es lo que el juego serializa al guardar: asi la cuenta
+-- sobrevive a cerrar y seguir la partida otro dia.
+
+local WHEEL = "The Wheel of Fortune"
+
+-- QUE EDICION SALIO, VENGA COMO VENGA.
+--
+-- El juego devuelve una tabla de banderas, { foil = true }. Steamodded
+-- reemplaza poll_edition entera (src/overrides.lua) y devuelve una CADENA con
+-- la clave, "e_foil". Como el envoltorio de abajo solo miraba la tabla, con
+-- Steamodded puesto el acierto se contaba pero la edicion no: en el log
+-- quedaba {"used":3,"hits":1} y ni rastro de que habia sido foil.
+--
+-- Se aceptan las tres formas que se han visto: la tabla de banderas, la
+-- cadena "e_foil", y una tabla con la clave dentro (.key o .name), por si
+-- alguna version la envuelve.
+local EDICIONES = {
+    foil = "foil", holo = "holo", polychrome = "polychrome",
+    negative = "negative",
+    e_foil = "foil", e_holo = "holo", e_polychrome = "polychrome",
+    e_negative = "negative",
+}
+
+local function edicion_de(ed)
+    if type(ed) == "string" then return EDICIONES[ed] end
+    if type(ed) ~= "table" then return nil end
+    -- { key = "e_foil" } o { name = "e_foil" }
+    local k = ed.key or ed.name
+    if type(k) == "string" and EDICIONES[k] then return EDICIONES[k] end
+    -- { foil = true }
+    for nombre, canon in pairs(EDICIONES) do
+        if ed[nombre] == true then return canon end
+    end
+    return nil
+end
+
+local function whist()
+    local g = G.GAME
+    if type(g) ~= "table" then return nil end
+    local t = g.runtrk_wheels
+    if type(t) ~= "table" then
+        t = { usos = 0, aciertos = 0, ed = {} }
+        g.runtrk_wheels = t
+    end
+    if type(t.ed) ~= "table" then t.ed = {} end
+    return t
+end
+
+if CFG.track_wheels and type(Card) == "table"
+   and type(Card.use_consumeable) == "function" then
+    local ref = Card.use_consumeable
+    function Card:use_consumeable(...)
+        pcall(function()
+            if try(function() return self.ability.name end) ~= WHEEL then return end
+            local t = whist(); if not t then return end
+            t.usos = (t.usos or 0) + 1
+        end)
+        return ref(self, ...)
+    end
+end
+
+if CFG.track_wheels and type(poll_edition) == "function" then
+    local ref = poll_edition
+    -- Es una funcion global del juego, no un metodo: se llama con la clave
+    -- por delante y aqui solo interesa una.
+    poll_edition = function(clave, ...)
+        local ed = ref(clave, ...)
+        if clave == "wheel_of_fortune" then
+            pcall(function()
+                local t = whist(); if not t then return end
+                -- Sin edicion no hubo acierto: Steamodded puede devolver nil
+                -- si ninguna entra en el reparto de pesos. Antes se contaba
+                -- la llamada como acierto pasara lo que pasara.
+                if ed == nil then return end
+                t.aciertos = (t.aciertos or 0) + 1
+                local nombre = edicion_de(ed)
+                -- Una edicion de otro mod no se reparte en las cuatro del
+                -- juego; el acierto queda contado y la pagina la vera como
+                -- "nada", que es raro y no merece una columna propia.
+                if nombre then t.ed[nombre] = (t.ed[nombre] or 0) + 1 end
+            end)
+        end
+        return ed
+    end
+end
+
+--- Lo que se manda: cuantas usaste, cuantas acertaron y de que fueron.
+local function wheel_summary()
+    if not CFG.track_wheels then return nil end
+    local g = G.GAME
+    local t = type(g) == "table" and g.runtrk_wheels or nil
+    if type(t) ~= "table" then return nil end
+    local usos = num(t.usos) or 0
+    if usos == 0 then return nil end
+
+    local ed = nil
+    if type(t.ed) == "table" then
+        for k, v in pairs(t.ed) do
+            local n = num(v)
+            if n and n > 0 then
+                ed = ed or {}
+                ed[k] = n
+            end
+        end
+    end
+    return { used = usos, hits = num(t.aciertos) or 0, editions = ed }
 end
 
 
@@ -1344,6 +1611,7 @@ local function collect_jokers()
             rental     = flags.rental or nil,
             perish_tally = tally,           -- rondas que le quedan
             sticker_conflict = conflict,    -- eternal + perishable: imposible
+            debuffed = debuffed_for_good(c) or nil,
         }
     end
     return out
@@ -1524,7 +1792,103 @@ local function profile_name()
     return n
 end
 
---- Nombre con el que se suben las partidas. Se coge el primero que haya:
+--------------------------------------------------------------
+-- Nombres que se puedan leer
+--------------------------------------------------------------
+--
+-- Hubo un jugador que aparecia en blanco en la web. Su nombre no estaba
+-- vacio: eran dos U+E0021, del bloque Tags de Unicode.
+--
+-- EL BLOQUE TAGS ES ASCII DISFRAZADO. U+E0020 a U+E007E son copias
+-- invisibles de los caracteres ASCII 0x20 a 0x7E, uno a uno: U+E0021 es
+-- TAG EXCLAMATION MARK, o sea "!". Quien se llama asi no se dejo el nombre
+-- vacio, se puso uno que no se ve. Se le quita el disfraz y aparece el suyo;
+-- aquel jugador se llamaba "!!".
+--
+-- El resto de invisibles no cifran ninguna letra —espacios de ancho cero,
+-- rellenos Hangul, selectores de variacion, marcas de direccion— asi que no
+-- hay nada que recuperar y se quitan.
+--
+-- Solo si despues de todo eso no queda nada visible se recurre al siguiente
+-- nombre de la lista. No se bloquea nada ni se pierde ninguna partida: un
+-- nombre ilegible es un nombre feo, no una partida invalida.
+
+--- Lua 5.1 no trae libreria utf8, asi que se recorre a mano.
+local function cps_utf8(s)
+    local i, n = 1, #s
+    return function()
+        if i > n then return nil end
+        local c = s:byte(i)
+        local largo, cp
+        if c < 0x80 then largo, cp = 1, c
+        elseif c < 0xE0 then largo, cp = 2, c % 0x20
+        elseif c < 0xF0 then largo, cp = 3, c % 0x10
+        else largo, cp = 4, c % 0x08 end
+        -- Secuencia cortada: se devuelve el byte crudo y se sigue. Un nombre
+        -- mal codificado no puede tirar la subida de la partida.
+        if i + largo - 1 > n then i = i + 1; return c end
+        for k = 1, largo - 1 do
+            local b = s:byte(i + k)
+            if not b or b < 0x80 or b > 0xBF then i = i + 1; return c end
+            cp = cp * 0x40 + (b % 0x40)
+        end
+        i = i + largo
+        return cp
+    end
+end
+
+local function enc_utf8(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+    end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+                           0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    end
+    return string.char(0xF0 + math.floor(cp / 0x40000),
+                       0x80 + math.floor(cp / 0x1000) % 0x40,
+                       0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+end
+
+--- Los que no se ven y no dicen nada, por rangos.
+local HUECOS = {
+    {0x00AD, 0x00AD}, {0x034F, 0x034F}, {0x061C, 0x061C},
+    {0x115F, 0x1160}, {0x17B4, 0x17B5}, {0x180B, 0x180E},
+    {0x200B, 0x200F}, {0x202A, 0x202E}, {0x2060, 0x2064},
+    {0x2066, 0x206F}, {0x3164, 0x3164}, {0xFE00, 0xFE0F},
+    {0xFEFF, 0xFEFF}, {0xFFA0, 0xFFA0},
+    -- Lo que queda del bloque Tags: la marca de idioma y la de cancelar,
+    -- que no son letras de nada.
+    {0xE0000, 0xE001F}, {0xE007F, 0xE007F},
+}
+
+local function es_hueco(cp)
+    for _, r in ipairs(HUECOS) do
+        if cp >= r[1] and cp <= r[2] then return true end
+    end
+    return false
+end
+
+--- Devuelve nil si no queda nada que se pueda leer.
+local function nombre_legible(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    local out = {}
+    for cp in cps_utf8(s) do
+        if cp >= 0xE0020 and cp <= 0xE007E then
+            out[#out + 1] = string.char(cp - 0xE0000)   -- ASCII disfrazado
+        elseif not es_hueco(cp) then
+            out[#out + 1] = enc_utf8(cp)
+        end
+    end
+    local r = table.concat(out)
+    r = r:gsub("%s+", " "):gsub("^ +", ""):gsub(" +$", "")
+    if r == "" then return nil end
+    return r
+end
+
+--- Nombre con el que se suben las partidas. Se coge el primero que, una vez
+--- hecho legible, deje algo:
 ---   1. lo escrito en la config del mod
 ---   2. player_name de settings.lua (compatibilidad)
 ---   3. tu nombre de Steam
@@ -1532,12 +1896,16 @@ end
 ---   5. "Anonymous"
 --- El numero de cuatro cifras se pega despues, asi que dos "Anonymous" nunca
 --- se confunden entre si.
+---
+--- Cada candidato se mira YA LIMPIO, no solo "no vacio": un nombre de Steam
+--- hecho de invisibles pasaba el `~= ""` de antes y llegaba a la web en
+--- blanco, tapando los siguientes de la lista que si servian.
 local function resolved_player_name()
-    if UI.player_name ~= "" then return UI.player_name end
-    if type(CFG.player_name) == "string" and CFG.player_name ~= "" then
-        return CFG.player_name
-    end
-    return steam_persona() or profile_name() or "Anonymous"
+    return nombre_legible(UI.player_name)
+        or nombre_legible(type(CFG.player_name) == "string" and CFG.player_name or nil)
+        or nombre_legible(steam_persona())
+        or nombre_legible(profile_name())
+        or "Anonymous"
 end
 
 --- Numero de cuatro cifras que se pega al nombre: "TimelessC1#0042".
@@ -1818,6 +2186,8 @@ local function build_payload(result)
         rounds = try(round_history),
         -- Los vales que canjeaste, en orden.
         vouchers = try(voucher_history),
+        -- Las Wheel of Fortune: cuantas usaste, cuantas acertaron y de que.
+        wheels = try(wheel_summary),
         hands        = try(collect_hands),
         -- El mazo al cerrar, con las de cristal rotas al final.
         deck         = CFG.track_deck and try(collect_deck) or nil,
@@ -2230,9 +2600,12 @@ MOD.config_tab = function()
     local code = try(resolved_user_code, "?")
     local tag  = try(resolved_user_tag, "????")
     SEED_UI.code = code
-    local persona = steam_persona()
+    -- Ya legible: si tu nombre de Steam son caracteres invisibles, la vista
+    -- previa de abajo saldria en blanco y pareceria que el mod esta roto.
+    local persona = nombre_legible(steam_persona())
     -- El nombre que saldria si dejas el cuadro vacio.
-    local auto = (persona or profile_name() or "Anonymous") .. "#" .. tag
+    local auto = (persona or nombre_legible(profile_name()) or "Anonymous") ..
+                 "#" .. tag
     -- Solo el dominio: la URL entera no cabe y lo que importa es a donde va.
     local host = CFG.endpoint ~= ""
         and (CFG.endpoint:match("^https?://([^/]+)") or CFG.endpoint)
