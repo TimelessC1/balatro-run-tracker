@@ -2564,6 +2564,74 @@ for i = 1, 3 do
 end
 
 --------------------------------------------------------------
+-- Avisar de que hay una version mas nueva
+--------------------------------------------------------------
+--
+-- El servidor mete la ultima version publicada en la respuesta de cada
+-- subida. No cuesta NADA: esa respuesta ya se enviaba y ya llegaba aqui,
+-- solo trae un campo mas. Ni una peticion extra ni una lectura de base, que
+-- es justo lo que no nos podemos permitir.
+--
+-- Lo que no cubre: si tienes la subida apagada nunca hablas con el servidor
+-- y por tanto nunca te enteras. Es coherente —no mandas nada, no recibes
+-- nada— y la alternativa seria llamar al servidor de alguien que pidio
+-- expresamente no hacerlo.
+
+--- "1.9.0" es MENOR que "1.10.0". Comparado como texto saldria al reves,
+--- que es el error clasico y no se ve hasta que llegas a la version 10.
+local function version_menor(a, b)
+    if type(a) ~= "string" or type(b) ~= "string" then return false end
+    local ap, bp = {}, {}
+    for n in a:gmatch("%d+") do ap[#ap + 1] = tonumber(n) end
+    for n in b:gmatch("%d+") do bp[#bp + 1] = tonumber(n) end
+    if #ap == 0 or #bp == 0 then return false end
+    for i = 1, math.max(#ap, #bp) do
+        local x, y = ap[i] or 0, bp[i] or 0
+        if x ~= y then return x < y end
+    end
+    return false
+end
+
+--- Lee el campo de la respuesta sin parsear el JSON entero: es un dato
+--- suelto y con forma fija, y el mod no lleva un decodificador.
+local function lee_latest(res_body)
+    if type(res_body) ~= "string" then return nil end
+    local v = res_body:match('"latest"%s*:%s*"([%d%.]+)"')
+    if v == "" then return nil end
+    return v
+end
+
+--- Guardada en la config para que el aviso del menu salga UNA vez por
+--- version y no en cada arranque, y para poder pintarlo en la pestana aunque
+--- esa sesion no hayas subido nada todavia.
+if type(UI.latest_seen) ~= "string" then UI.latest_seen = "" end
+--- La que ya se enseño en el menu principal.
+if type(UI.latest_shown) ~= "string" then UI.latest_shown = "" end
+
+local function mia()
+    return MOD and MOD.version or nil
+end
+
+--- true si hay una mas nueva que la instalada.
+local function hay_actualizacion()
+    local v = UI.latest_seen
+    if type(v) ~= "string" or v == "" then return false end
+    return version_menor(mia(), v)
+end
+
+local function nota_latest(res_body)
+    local v = lee_latest(res_body)
+    if not v or v == UI.latest_seen then return end
+    UI.latest_seen = v
+    pcall(SMODS.save_mod_config, MOD)
+    if version_menor(mia(), v) then
+        log("hay una version mas nueva publicada: " .. v ..
+            " (esta es la " .. tostring(mia()) .. ")")
+    end
+end
+
+
+--------------------------------------------------------------
 -- Pestana de configuracion (Mods > Run Tracker > Config)
 --------------------------------------------------------------
 
@@ -2723,6 +2791,17 @@ MOD.config_tab = function()
     -- al lado de otra cosa la desplazaria cada vez.
     fila(row({ dyn_txt(SEED_UI, "status", 0.28) }))
 
+    -- Version nueva. Aqui NO se va nunca, a diferencia del cartel del menu,
+    -- que sale una vez. Quien lo cerro sin actualizar lo sigue teniendo a
+    -- mano, y quien venga a esta pestana por cualquier otra cosa lo ve.
+    if hay_actualizacion() then
+        fila(row({
+            txt("Update available: ", 0.3, G.C.UI.TEXT_INACTIVE),
+            txt(UI.latest_seen, 0.34, G.C.BLUE),
+            txt("   you are on " .. tostring(mia()), 0.26, G.C.UI.TEXT_INACTIVE),
+        }))
+    end
+
     -- Las dos lineas del pie, juntas: dicen lo mismo de antes en la mitad
     -- de sitio.
     fila(row({ txt(host .. "  -  local copy in " .. TXT_FILE,
@@ -2786,6 +2865,60 @@ local function first_run_notice()
     end
 end
 
+-- El cartel de version nueva. Mismo sitio y misma maquinaria que el de
+-- primer arranque: el menu principal, antes de ponerse a jugar.
+--
+-- UNA VEZ POR VERSION, no en cada arranque. Un cartel que sale siempre se
+-- aprende a cerrar sin leerlo en dos dias, y entonces ya no avisa de nada;
+-- el que sale cuando hay algo nuevo se lee. Quien lo cierre y no actualice
+-- lo vuelve a ver cuando salga la siguiente, y mientras tanto lo tiene en la
+-- pestana de config, que no se va nunca.
+local function update_notice()
+    if not hay_actualizacion() then return end
+    if UI.latest_shown == UI.latest_seen then return end
+    -- Detras del de primer arranque: a quien acaba de instalar el mod no se
+    -- le abren dos carteles seguidos.
+    if not UI.notice_seen then return end
+    if not (G.STATES and G.STATE == G.STATES.MENU) then return end
+    if G.OVERLAY_MENU then return end
+    if type(G.FUNCS.overlay_menu) ~= "function" then return end
+    if type(create_UIBox_generic_options) ~= "function" then return end
+
+    local nueva = UI.latest_seen
+    local ok = pcall(function()
+        G.SETTINGS.paused = true
+        G.FUNCS.overlay_menu({
+            definition = create_UIBox_generic_options({
+                back_label = "OK",
+                contents = {
+                    row({ txt("Run Tracker " .. nueva .. " is out", 0.5) }),
+                    row({ txt("you are on " .. tostring(mia()),
+                        0.32, G.C.UI.TEXT_INACTIVE) }),
+                    row({ txt(" ", 0.25) }),
+                    -- Por que deberia importarle: no es un capricho de
+                    -- numero, es que sus partidas se guardan con menos datos.
+                    row({ txt("Your runs still upload, but the newest",
+                        0.32, G.C.UI.TEXT_INACTIVE) }),
+                    row({ txt("columns on the site stay empty for them",
+                        0.32, G.C.UI.TEXT_INACTIVE) }),
+                    row({ txt(" ", 0.25) }),
+                    row({ txt("Update from your mod manager, or from",
+                        0.32, G.C.UI.TEXT_INACTIVE) }),
+                    row({ txt("github.com/TimelessC1/balatro-run-tracker",
+                        0.3, G.C.BLUE) }),
+                },
+            }),
+        })
+    end)
+
+    if ok then
+        UI.latest_shown = nueva
+        pcall(SMODS.save_mod_config, MOD)
+        log("update notice shown: " .. nueva .. " (esta es la " ..
+            tostring(mia()) .. ")")
+    end
+end
+
 --------------------------------------------------------------
 
 --- on_done(enviada, info, codigo). El codigo llega tal cual para poder
@@ -2815,12 +2948,15 @@ local function post(body, on_done)
         if https.asyncRequest then
             https.asyncRequest(CFG.endpoint, opts, function(code, res_body)
                 local good = type(code) == "number" and code >= 200 and code < 300
+                -- La respuesta trae de paso la ultima version publicada.
+                pcall(nota_latest, res_body)
                 pcall(on_done, good, tostring(code) .. " " .. tostring(res_body), code)
             end)
         else
             -- fallback sincrono (bloquea un instante, solo si no hay async)
             local code, res_body = https.request(CFG.endpoint, opts)
             local good = type(code) == "number" and code >= 200 and code < 300
+            pcall(nota_latest, res_body)
             pcall(on_done, good, tostring(code) .. " " .. tostring(res_body), code)
         end
     end)
@@ -3389,6 +3525,7 @@ function Game:update(dt)
             log("state -> " .. state_name(G.STATE), "debug")
             if CFG.only_vanilla_jokers then scan_jokers_for_mods() end
             first_run_notice()
+            update_notice()
             if G.STATES and G.STATE == G.STATES.GAME_OVER then
                 -- Entrar en GAME_OVER siempre es perder, digan lo que digan
                 -- G.GAME.won o el ante en el que estes.
